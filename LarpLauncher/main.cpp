@@ -156,7 +156,10 @@ struct Settings {
     bool wheelInvert = false;
     bool directMouse = false;   // opt-in in larp
     bool mapMouse = true;
-    bool keyboardDriving = false;
+    bool keyboardDriving = false;   // controls.ini keyboard_driving (larp 1.1.12+)
+    float adsSens = 1.0f;           // controls.ini ads_sensitivity
+    bool lmbMelee = false;          // controls.ini lmb_melee
+    std::wstring ctlProfile;        // controls.ini profile, as larp's F10 menu set it
     bool vehicleAutoCenter = true;  // controls.ini default
     bool firstPerson = false;
     bool mfgUnlocker = false;
@@ -488,10 +491,17 @@ static std::wstring ControlsIni() { return Join(gRoot, L"controls.ini"); }
 
 // Pulls the values in larp's files into the launcher's settings.
 static void LoadGameIni();
+static bool gLarpNewCtl = false;      // this larp's controls.example.ini knows keyboard_driving / ads_sensitivity (1.1.12+)
+static bool gLarpHasSdl = false;      // bin\SDL3.dll is there: DualSense / DualShock 4 work natively
 static void LoadLarpFiles() {
     LoadGameIni();
     if (gRoot.empty()) return;
     std::string t, v;
+    {
+        std::string ex; ReadBytes(Join(gRoot, L"controls.example.ini"), ex);
+        gLarpNewCtl = ex.find("ads_sensitivity") != std::string::npos && ex.find("keyboard_driving") != std::string::npos;
+        gLarpHasSdl = FileThere(Join(LarpBin(), L"SDL3.dll"));
+    }
     if (ReadBytes(OptionsIni(), t)) {
         if (IniGet(t, "frame_rate", v)) S.frameRate = v == "30" ? 0 : v == "40" ? 1 : 2;
         if (IniGet(t, "stream_budget", v)) S.streamBudget = v == "default" ? 0 : Clampi(atoi(v.c_str()), 0, 9999999);
@@ -501,6 +511,11 @@ static void LoadLarpFiles() {
         if (IniGet(t, "invert_y", v)) S.invertY = atoi(v.c_str()) != 0;
         if (IniGet(t, "wheel_invert", v)) S.wheelInvert = atoi(v.c_str()) != 0;
         if (IniGet(t, "vehicle_auto_center", v)) S.vehicleAutoCenter = atoi(v.c_str()) != 0;
+        S.keyboardDriving = IniGet(t, "keyboard_driving", v) && atoi(v.c_str()) != 0;
+        S.adsSens = IniGet(t, "ads_sensitivity", v) ? Clampf((float)atof(v.c_str()), 0.1f, 2.f) : 1.f;
+        S.lmbMelee = IniGet(t, "lmb_melee", v) && atoi(v.c_str()) != 0;
+        S.ctlProfile.clear();
+        if (IniGet(t, "profile", v)) for (char c : v) S.ctlProfile.push_back((wchar_t)c);
     }
 }
 
@@ -527,7 +542,8 @@ static void SyncLarpFiles() {
     {
         std::string t, v;
         bool had = ReadBytes(ControlsIni(), t);
-        bool custom = fabsf(S.mouseSens - 1.f) > 0.004f || S.invertY || S.wheelInvert || !S.vehicleAutoCenter;
+        bool custom = fabsf(S.mouseSens - 1.f) > 0.004f || S.invertY || S.wheelInvert || !S.vehicleAutoCenter ||
+                      S.keyboardDriving || fabsf(S.adsSens - 1.f) > 0.004f || S.lmbMelee;
         if (!had && !custom) return;                  // larp's built-in defaults: nothing to write
         if (!had) {
             ReadBytes(Join(gRoot, L"controls.example.ini"), t);
@@ -539,6 +555,13 @@ static void SyncLarpFiles() {
         put("invert_y", S.invertY ? "1" : "0");
         put("wheel_invert", S.wheelInvert ? "1" : "0");
         put("vehicle_auto_center", S.vehicleAutoCenter ? "1" : "0");
+        auto putNew = [&](const char* k, const std::string& val, bool isDefault) {
+            if (IniGet(n, k, v)) { if (v != val) n = IniSet(n, k, val); }
+            else if (!isDefault) n = IniSet(n, k, val);
+        };
+        putNew("keyboard_driving", S.keyboardDriving ? "1" : "0", !S.keyboardDriving);
+        putNew("ads_sensitivity", FStr(S.adsSens), fabsf(S.adsSens - 1.f) <= 0.004f);
+        putNew("lmb_melee", S.lmbMelee ? "1" : "0", !S.lmbMelee);
         if (!had || n != t) WriteBytes(ControlsIni(), n);
     }
 }
@@ -548,7 +571,7 @@ static void SyncLarpFiles() {
 struct GOpt { const char* key; const wchar_t* name; const wchar_t* note; const wchar_t* tip; const char* vals; const wchar_t* labs; float w; };
 enum {
     G_RES, G_UPS, G_UPMODE, G_SHARP, G_FG, G_FGEN, G_REFLEX, G_EXPO, G_MBLUR, G_TEXDET, G_HUDSCALE, G_HUDPLACE,
-    G_LANG, G_FP, G_CVV, G_Q0
+    G_LANG, G_FP, G_CVV, G_KEEPPIPE, G_Q0
 };
 #define QV "default|low|medium|high|ultra"
 #define QL L"Default|Low|Medium|High|Ultra"
@@ -597,6 +620,9 @@ static const GOpt kG[] = {
     { "nvapi_cvv", L"CPU-visible video memory", L"NVIDIA: RTX 20, or Windows 10 on RTX 30/40/50",
       L"For NVIDIA cards with Resizable BAR when Windows lacks GPU upload heaps (RTX 20, or Windows 10 / before 24H2). Leave on Default otherwise. Next start.",
       "default|off|on", L"Default|Off|On", 300.f },
+    { "keep_graphics_pipelines", L"Keep shaders in RAM", L"Only for PCs with 64 GB of RAM or more",
+      L"Keeps the built shaders in system memory, for fewer hitches. larp says: only on PCs with 64 GB or more of RAM. Next start. (larp 1.1.12+)",
+      "default|off|on", L"Default|Off|On", 300.f },
     { "texture_quality", L"Textures", L"", L"Quality of surface textures.", QV, QL, 440.f },
     { "directional_shadow_quality", L"Sun shadows", L"", L"Quality of shadows from the sun.", QV, QL, 440.f },
     { "local_shadow_quality", L"Light shadows", L"", L"Quality of shadows from lamps and headlights.", QV, QL, 440.f },
@@ -638,6 +664,19 @@ static void LoadGameIni() {
         if (gGameIniThere && IniGet(t, kG[i].key, v))
             for (size_t k = 0; k < gG[i].vals.size(); k++) if (LowerTrim(gG[i].vals[k]) == v) { gG[i].idx = (int)k; break; }
     }
+}
+static std::string GetGameKey(const char* key) {
+    std::string t, v;
+    if (!gRoot.empty() && ReadBytes(GameIni(), t) && IniGet(t, key, v)) return v;
+    return "default";
+}
+static void SetGameKey(const char* key, const std::string& val) {
+    if (gRoot.empty()) return;
+    std::string t;
+    if (!ReadBytes(GameIni(), t))
+        t = "; The compatibility layer's settings for this title. The menu over the game (F10) shows the same options.\r\n\r\n";
+    std::string n = IniSet(t, key, val);
+    if (n != t) { EnsureDir(DataDir()); EnsureDir(ParentOf(GameIni())); WriteBytes(GameIni(), n); gGameIniThere = true; }
 }
 static void SetGameOpt(int i, int idx) {
     if (gRoot.empty()) return;
@@ -1362,11 +1401,15 @@ static void StartMigration() {
 static void RunDefenderFix() {
     std::wstring bat = Join(gRoot, L"2b-Optional-Defender-Exclusion-RunAsAdmin.bat");
     std::wstring file = bat;
-    if (!FileThere(bat)) {                                // older larp: the same thing, written here
+    std::string custom = GetGameKey("pipeline_cache_dir");
+    bool own = custom != "default" && !custom.empty();
+    std::wstring pipes = Join(CacheDir(), L"pipelines");
+    if (own) { pipes.clear(); for (char c : custom) pipes.push_back((wchar_t)c); }
+    if (own || !FileThere(bat)) {                          // custom folder or older larp: the same thing, written here
         wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
         file = Join(tmp, L"larp-defender-exclusion.cmd");
         std::string body = "@echo off\r\ntitle Larp - Defender exclusion for the shader cache\r\n"
-            "powershell -NoProfile -Command \"Add-MpPreference -ExclusionPath '" + Narrow(Join(CacheDir(), L"pipelines")) + "'\"\r\n"
+            "powershell -NoProfile -Command \"Add-MpPreference -ExclusionPath '" + Narrow(pipes) + "'\"\r\n"
             "echo Added. The first launch builds shaders faster now.\r\npause\r\n";
         if (!WriteBytes(file, body)) { gMessage = L"Could not write the temporary script."; gMessageKind = 2; return; }
     }
@@ -3577,6 +3620,21 @@ static void PageControls() {
         }
         Tip(L"On the world map: click sets a waypoint, drag pans, the wheel zooms.");
         RowToggle(L"Mouse on the world map", L"Click for a waypoint, drag to pan, wheel to zoom", S.mapMouse);
+        if (gLarpNewCtl) {
+            Tip(L"At the wheel of a car, boat or bike: W and S are gas and brake, Shift and Ctrl lean, the mouse buttons are LB and RB. Saved in controls.ini.");
+            RowToggle(L"Keyboard driving", L"W / S are gas and brake at the wheel", S.keyboardDriving);
+            Tip(L"Look speed while aiming a weapon, as a multiplier of the normal speed. 1.00 is no change. Saved in controls.ini.");
+            RowSlider(L"Aiming sensitivity", L"Look speed while aiming - 1.00 is no change", S.adsSens, 0.1f, 2.f, F2Str(S.adsSens) + L"x");
+            Tip(L"With no weapon out, the left mouse button punches too. Saved in controls.ini.");
+            RowToggle(L"Left click punches", L"Unarmed on foot", S.lmbMelee);
+            {
+                std::wstring pr = S.ctlProfile.empty() ? std::wstring(L"modern (built-in)") : S.ctlProfile;
+                RowStart(L"Controls profile", L"Now: " + pr + L" - change it in game with F10, Controls");
+                Tip(L"Modern is larp's built-in layout, Classic is the classic PC layout, Custom is your own bindings. "
+                    L"Pick it in the game's F10 menu under Controls - picking a preset there replaces every binding in controls.ini.");
+                RowEnd(true);
+            }
+        }
         {
             float y = RowStart(L"Key bindings", FileThere(ControlsIni()) ? L"Your controls.ini" : L"Makes controls.ini from larp's example");
             if (Button(NextId(), gRowL + gRowW - 170.f, y + 2.f, 170.f, 34.f, L"Edit key bindings", 0, !gRoot.empty())) {
@@ -3593,6 +3651,9 @@ static void PageControls() {
     }
     if (S.controls == 0 || S.controls == 3) {
         RowHead(L"DUALSENSE");
+        if (!gRoot.empty() && !gLarpHasSdl)
+            RowInfo(L"This larp package has no bin\\SDL3.dll, so DualSense and DualShock 4 only work through Steam Input or DS4Windows. "
+                    L"Put SDL3.dll (from libsdl.org) in larp's bin folder for native support with triggers, rumble and light bar.");
         Tip(L"The PS5 controller's triggers push back when you shoot or brake. Works over USB and Bluetooth. On in larp's own launcher.");
         RowToggle(L"Adaptive triggers", L"Over USB and Bluetooth", S.dsTriggers);
         Tip(L"Rumble is felt in the triggers as well as the grips.");
@@ -3620,6 +3681,37 @@ static void PagePerformance() {
     RowSliderI(L"Streaming budget", L"Lower it if video memory fills up. Saved to options.ini", S.streamBudget, 0, 6200,
         S.streamBudget == 0 ? std::wstring(L"Default") : IntStr(S.streamBudget) + L" MB", 100);
     RowHead(L"SHADERS AND LOADING");
+    {
+        MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);
+        int ramGB = (int)((ms.ullTotalPhys + (512ull << 20)) >> 30);
+        GInit();
+        int v = gG[G_KEEPPIPE].idx;
+        Tip(kG[G_KEEPPIPE].tip);
+        RowSeg(kG[G_KEEPPIPE].name, std::wstring(L"For 64 GB of RAM or more - this PC has ") + IntStr(ramGB) + L" GB",
+               gG[G_KEEPPIPE].labp.data(), (int)gG[G_KEEPPIPE].labp.size(), v, 300.f);
+        if (v != gG[G_KEEPPIPE].idx) SetGameOpt(G_KEEPPIPE, v);
+    }
+    if (!gRoot.empty()) {
+        std::string cur = GetGameKey("pipeline_cache_dir");
+        std::wstring shown;
+        if (cur.empty() || cur == "default") shown = L"Default: " + Join(CacheDir(), L"pipelines");
+        else for (char c : cur) shown.push_back((wchar_t)c);
+        float y = RowStart(L"Shader cache folder", shown);
+        if (Button(NextId(), gRowL + gRowW - 230.f, y + 2.f, 120.f, 32.f, L"Choose...")) {
+            std::wstring pick;
+            if (PickFolder(hWnd, pick)) {
+                bool ascii = true;
+                for (wchar_t c : pick) if (c > 126 || c == L';' || c == L'#') ascii = false;
+                if (!ascii) { gMessage = L"That folder's path has a ; # or non-English letter, which settings.ini can't hold. Pick another."; gMessageKind = 2; }
+                else { SetGameKey("pipeline_cache_dir", Narrow(pick)); Toast(L"Shader cache folder set - takes effect next start", 1); }
+            }
+        }
+        if (Button(NextId(), gRowL + gRowW - 100.f, y + 2.f, 100.f, 32.f, L"Default", 0, !(cur.empty() || cur == "default")))
+            SetGameKey("pipeline_cache_dir", "default");
+        Tip(L"Where the built shaders are kept (about 2.5 GB, 75,000 files). Put it on your fastest drive - an NVMe SSD - for quicker loading. "
+            L"Takes effect at the next start; the shaders are built again in the new place. (larp 1.1.12+, older builds ignore it.)");
+        RowEnd(true);
+    }
     {
         static const wchar_t* lab[5] = { L"Default", L"Low", L"Medium", L"High", L"Max" };
         Tip(L"How many CPU threads build shaders. More is faster to build but can stutter while playing. Default is larp's own choice.");
