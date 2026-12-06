@@ -1,0 +1,20 @@
+# Visual Studio
+.vs/
+x64/
+Debug/
+Release/
+*.user
+*.pdb
+*.ipdb
+*.iobj
+*.obj
+*.ilk
+*.aps
+
+# personal files the launcher or larp write
+launcher.ini
+game-dir.txt
+
+# your own art stays local
+LarpLauncher/art/*
+!LarpLauncher/art/README.txt

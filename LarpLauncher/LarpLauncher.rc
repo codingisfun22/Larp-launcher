@@ -1,0 +1,10 @@
+// Built into LarpLauncher.exe. The icon always; a logo and a backdrop video only
+// when you put them in the art folder (see README) - the project defines
+// LARP_LOGO / LARP_BACKDROP by itself when the files are there.
+1   ICON   "app.ico"
+#ifdef LARP_LOGO
+101 RCDATA "art\\logo.png"
+#endif
+#ifdef LARP_BACKDROP
+102 RCDATA "art\\backdrop.mp4"
+#endif
