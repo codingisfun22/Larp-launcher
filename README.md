@@ -33,7 +33,12 @@ larp's NVIDIA and AMD packages.
   the NVIDIA shader heap is at its default, a *Run NVIDIA fix* button appears.
   Exit codes are explained in plain words with the fix.
 - **Fixes tab:** NVIDIA shader-heap fix (`larp.exe nv-profile`), rebuild shader
-  cache, wrong-graphics-chip fix, `zip-logs` bundle, and where everything lives.
+  cache, wrong-graphics-chip fix, `zip-logs` bundle, the Defender exclusion for
+  a faster first launch, and where everything lives.
+- **One-click larp updates:** extract a new larp zip next to the old one and the
+  launcher spots it. *Update to larp x.y.z* moves your saves (`data\`), shader
+  cache, game folder, `controls.ini` and `options.ini` values across, as larp's
+  README says to do, and switches to it.
 - **Tooltips on everything.** Hover over any tab, button, badge or setting.
 - **Any screen:** it zooms itself to fit small laptops and fills big or ultrawide
   monitors in fullscreen, without stretching. Esc, F11 or a double-click on the bar

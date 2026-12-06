@@ -1251,6 +1251,132 @@ static void ZipLogs() {
 }
 
 
+// ---- a newer larp next to this one --------------------------------------------
+// larp updates come as a new zip: extract it, then copy data\, cache\, game-dir.txt
+// and your changed controls.ini / options.ini across (larp's own README). The
+// launcher notices a newer package beside the current one and does that for you.
+static std::wstring BuildLineOf(const std::wstring& root) {
+    HANDLE f = CreateFileW(Join(root, L"BUILD.txt").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return L"";
+    char b[256] = {}; DWORD rd = 0; ReadFile(f, b, sizeof b - 1, &rd, nullptr); CloseHandle(f);
+    std::wstring w;
+    for (DWORD i = 0; i < rd && b[i] != '\r' && b[i] != '\n'; i++) w.push_back(b[i] >= 32 && b[i] < 127 ? (wchar_t)b[i] : L' ');
+    return TrimWS(w);
+}
+static std::wstring VerOfLine(const std::wstring& line) {
+    size_t v = line.find(L" v");
+    if (v == std::wstring::npos) return L"";
+    size_t e = line.find(L' ', v + 2);
+    std::wstring s = line.substr(v + 2, (e == std::wstring::npos ? line.size() : e) - (v + 2));
+    return s.size() > 12 ? L"" : s;
+}
+static long long VerKey(const std::wstring& v) {        // 1.1.7 -> 1001007
+    long long k = 0; int parts = 0; long long cur = 0; bool any = false;
+    for (wchar_t c : v + L".") {
+        if (c >= L'0' && c <= L'9') { cur = cur * 10 + (c - L'0'); any = true; }
+        else if (c == L'.') { if (!any) return -1; k = k * 1000 + cur; cur = 0; any = false; parts++; }
+        else return -1;
+    }
+    while (parts++ < 3) k *= 1000;
+    return k;
+}
+static std::wstring gNewRoot, gNewExe, gNewVer, gNewToasted;
+static void FindNewerLarp() {
+    gNewRoot.clear(); gNewExe.clear(); gNewVer.clear();
+    if (gRoot.empty()) return;
+    long long best = VerKey(VerOfLine(BuildLineOf(gRoot)));
+    if (best < 0) return;                                 // can't tell this one's version: don't guess
+    std::wstring bases[2] = { ParentOf(ParentOf(gRoot)), ParentOf(gRoot) };
+    for (auto& base : bases) {
+        if (base.empty()) continue;
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(Join(base, L"*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
+            std::wstring d = Join(base, fd.cFileName), r, e;
+            if (!LarpIn(d, r, e) && !LarpIn(Join(d, L"Larp"), r, e)) continue;
+            if (_wcsicmp(r.c_str(), gRoot.c_str()) == 0) continue;
+            std::wstring ver = VerOfLine(BuildLineOf(r));
+            long long k = VerKey(ver);
+            if (k > best) { best = k; gNewRoot = r; gNewExe = e; gNewVer = ver; }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+}
+
+static volatile LONG gMigrState = 0;                       // 0 idle, 1 copying, 2 done, 3 something failed
+static std::wstring gMigrFrom, gMigrTo, gMigrToExe, gMigrVer;
+static bool CopyTree(const std::wstring& from, const std::wstring& intoDir) {
+    std::wstring f = from; f.push_back(L'\0');
+    std::wstring t = intoDir; t.push_back(L'\0');
+    SHFILEOPSTRUCTW op{};
+    op.wFunc = FO_COPY; op.pFrom = f.c_str(); op.pTo = t.c_str();
+    op.fFlags = FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI | FOF_SIMPLEPROGRESS;
+    op.lpszProgressTitle = L"Moving your larp files to the new version";
+    return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+}
+static bool SameVolume(const std::wstring& a, const std::wstring& b) {
+    wchar_t va[MAX_PATH] = L"", vb[MAX_PATH] = L"";
+    return GetVolumePathNameW(a.c_str(), va, MAX_PATH) && GetVolumePathNameW(b.c_str(), vb, MAX_PATH) && _wcsicmp(va, vb) == 0;
+}
+static DWORD WINAPI MigrProc(LPVOID) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const std::wstring& a = gMigrFrom; const std::wstring& b = gMigrTo;
+    bool ok = true;
+    // small files: the game's folder, your keys, and options.ini's two values (merged,
+    // so a newer options.ini keeps its own comments and keys)
+    if (FileThere(Join(a, L"game-dir.txt"))) ok &= CopyFileW(Join(a, L"game-dir.txt").c_str(), Join(b, L"game-dir.txt").c_str(), FALSE) != 0;
+    if (FileThere(Join(a, L"controls.ini"))) ok &= CopyFileW(Join(a, L"controls.ini").c_str(), Join(b, L"controls.ini").c_str(), FALSE) != 0;
+    {
+        std::string oldT, newT, v;
+        if (ReadBytes(Join(a, L"options.ini"), oldT) && ReadBytes(Join(b, L"options.ini"), newT)) {
+            std::string n = newT;
+            if (IniGet(oldT, "frame_rate", v)) n = IniSet(n, "frame_rate", v);
+            if (IniGet(oldT, "stream_budget", v)) n = IniSet(n, "stream_budget", v);
+            if (n != newT) ok &= WriteBytes(Join(b, L"options.ini"), n);
+        }
+    }
+    // your saves and the game's settings
+    if (DirThere(Join(a, L"data"))) ok &= CopyTree(Join(a, L"data"), b);
+    if (DirThere(Join(a, L"mods"))) ok &= CopyTree(Join(a, L"mods"), b);
+    // the shader cache: moved when it can be (instant on the same drive), else copied
+    if (DirThere(Join(a, L"cache"))) {
+        bool moved = !DirThere(Join(b, L"cache")) && SameVolume(a, b) &&
+                     MoveFileExW(Join(a, L"cache").c_str(), Join(b, L"cache").c_str(), 0);
+        if (!moved) ok &= CopyTree(Join(a, L"cache"), b);
+    }
+    CoUninitialize();
+    InterlockedExchange(&gMigrState, ok ? 2 : 3);
+    return 0;
+}
+static void StartMigration() {
+    if (gNewRoot.empty() || gMigrState == 1 || gProc) return;
+    gMigrFrom = gRoot; gMigrTo = gNewRoot; gMigrToExe = gNewExe; gMigrVer = gNewVer;
+    InterlockedExchange(&gMigrState, 1);
+    HANDLE t = CreateThread(nullptr, 0, MigrProc, nullptr, 0, nullptr);
+    if (t) CloseHandle(t); else InterlockedExchange(&gMigrState, 3);
+}
+
+// ---- larp's optional Defender exclusion for the shader cache (larp 1.1.7+)
+static void RunDefenderFix() {
+    std::wstring bat = Join(gRoot, L"2b-Optional-Defender-Exclusion-RunAsAdmin.bat");
+    std::wstring file = bat;
+    if (!FileThere(bat)) {                                // older larp: the same thing, written here
+        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+        file = Join(tmp, L"larp-defender-exclusion.cmd");
+        std::string body = "@echo off\r\ntitle Larp - Defender exclusion for the shader cache\r\n"
+            "powershell -NoProfile -Command \"Add-MpPreference -ExclusionPath '" + Narrow(Join(CacheDir(), L"pipelines")) + "'\"\r\n"
+            "echo Added. The first launch builds shaders faster now.\r\npause\r\n";
+        if (!WriteBytes(file, body)) { gMessage = L"Could not write the temporary script."; gMessageKind = 2; return; }
+    }
+    SHELLEXECUTEINFOW ei{}; ei.cbSize = sizeof ei; ei.lpVerb = L"runas";
+    ei.lpFile = file.c_str(); ei.nShow = SW_SHOWNORMAL; ei.fMask = SEE_MASK_NOASYNC;
+    if (ShellExecuteExW(&ei)) { gMessage = L"Follow the window that opened (press 1 to add the exclusion)."; gMessageKind = 0; }
+    else { gMessage = L"The administrator prompt has to be allowed for this to work."; gMessageKind = 2; }
+}
+
+
 
 // Exe picker, for Add Game (.exe).
 static bool PickExeFile(HWND owner, std::wstring& out) {
@@ -2985,6 +3111,16 @@ static void PageLibrary() {
         w = PillBtn(NextId(), S.skipIntro ? L"Skip intro" : L"Play intro", x, y, false, &hit);
         TipRect(x, y, w, 28.f, L"Skip intro goes straight to the menu, like larp's own launcher does. Click to change.");
         if (hit) { S.skipIntro = !S.skipIntro; gDirty = true; }
+        x += w + 8.f;
+        if (gMigrState == 1) {
+            w = PillBtn(NextId(), L"Moving to larp " + gMigrVer + L"...", x, y, true, &hit);
+            TipRect(x, y, w, 28.f, L"Copying your saves, settings and shader cache into the new larp folder.");
+        } else if (!gNewVer.empty() && !gProc) {
+            w = PillBtn(NextId(), L"Update to larp " + gNewVer, x, y, true, &hit);
+            TipRect(x, y, w, 28.f, L"A newer larp is next to this one:\n" + gNewRoot +
+                L"\nClick to switch to it. Your saves (data), shader cache, game folder, keys (controls.ini) and options.ini values come across, as larp's README says to do. The old folder is left in place.");
+            if (hit) StartMigration();
+        }
     }
     y += 42.f;
     {   // actions
@@ -3517,7 +3653,7 @@ static void PageFixes() {
 
     const float cw = (gRowW - 16.f) / 2.f;
     struct Tool { const wchar_t* head; const wchar_t* body; const wchar_t* btn; int act; bool on; const wchar_t* tip; };
-    Tool tools[4] = {
+    Tool tools[5] = {
         { L"NVIDIA SHADER HEAP", L"The NVIDIA driver caps the shader heap at 512 MB, which crashes the game right after the loading screen. Run this once; Windows asks for administrator.",
           gGpu.vendor == 1 ? L"Run the fix" : L"NVIDIA cards only", 0, gGpu.vendor == 1,
           L"Runs larp.exe nv-profile to raise the NVIDIA shader heap for the game. Only needed once per driver install." },
@@ -3530,8 +3666,11 @@ static void PageFixes() {
         { L"LOGS", L"Bundle the logs for a bug report with your Windows username taken out, or read the last run yourself.",
           L"Bundle logs", 3, true,
           L"Runs larp.exe zip-logs and opens the logs folder with the ZIP in it - attach that to a bug report." },
+        { L"FASTER FIRST LAUNCH", L"The first start writes about 75,000 small shader files. Excluding that one folder from Windows Defender stops it scanning each one. Optional; asks for administrator.",
+          L"Add Defender exclusion", 4, !gRoot.empty(),
+          L"Runs larp's 2b-Optional-Defender-Exclusion-RunAsAdmin.bat: excludes only cache\\pipelines (compiled shader data, no programs). Press 1 in the window to add it, 2 to remove it." },
     };
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         float x = gRowL + (i % 2) * (cw + 16.f);
         float y = gRowY + (i / 2) * 176.f;
         bool hot = i == 0 && gNvHeapHint && gGpu.vendor == 1;
@@ -3545,6 +3684,7 @@ static void PageFixes() {
             case 0: RunNvFix(); break;
             case 1: RebuildCache(); break;
             case 2: ShellExecuteW(nullptr, L"open", L"ms-settings:display-advancedgraphics", nullptr, nullptr, SW_SHOWNORMAL); break;
+            case 4: RunDefenderFix(); break;
             default: ZipLogs(); break;
             }
         }
@@ -3556,11 +3696,11 @@ static void PageFixes() {
             TipRect(bx, y + 110.f, 110.f, 34.f, L"Open logs\\play.log - what larp printed during the last game.");
         }
     }
-    gRowY += 2 * 176.f + 8.f;
+    gRowY += 3 * 176.f + 8.f;
 
     RowHead(L"WHERE THINGS ARE");
     {
-        float y = RowStart(L"Larp", gRoot.empty() ? (gScanBusy ? L"Looking..." : L"Not found") : LarpExe());
+        float y = RowStart(gLarpVer.empty() ? std::wstring(L"Larp") : L"Larp " + gLarpVer, gRoot.empty() ? (gScanBusy ? L"Looking..." : L"Not found") : LarpExe());
         if (Button(NextId(), gRowL + gRowW - 110.f, y + 2.f, 110.f, 32.f, L"Change...")) {
             std::wstring pick;
             if (PickFolder(hWnd, pick)) {
@@ -3964,6 +4104,32 @@ static void Frame() {
                 gMessage = L"Couldn't find everything. Use Add Game, or pick the Larp folder on the Fixes tab.";
                 gMessageKind = 2;
                 Toast(gGameDir.empty() ? L"Couldn't find the game - use Add Game" : L"Couldn't find larp - set it on the Fixes tab", 2);
+            }
+        }
+    }
+    {   // a newer larp beside this one? (checked when the folder changes, and every 20 s)
+        static std::wstring checked; static float next = 0.f;
+        if (checked != gRoot || gTime >= next) {
+            checked = gRoot; next = gTime + 20.f;
+            if (gMigrState == 0) FindNewerLarp();
+            if (!gNewVer.empty() && gNewToasted != gNewRoot) {
+                gNewToasted = gNewRoot;
+                Toast(L"larp " + gNewVer + L" found - press Update on the Library tab", 1);
+            }
+        }
+        LONG ms = gMigrState;
+        if (ms == 2 || ms == 3) {
+            InterlockedExchange(&gMigrState, 0);
+            if (ms == 2) {
+                gRoot = gMigrTo; gLarpExePath = gMigrToExe; SaveLarpRoot(); LoadLarpFiles();
+                gNewRoot.clear(); gNewVer.clear();
+                Preflight();
+                gMessage = L"Now using larp " + gMigrVer + L". Your saves, settings, keys and shader cache came across."; gMessageKind = 1;
+                Toast(L"Updated to larp " + gMigrVer, 1);
+            } else {
+                gMessage = L"Some files could not be copied to the new larp, so the launcher is still using the old one. Close the game and anything using those folders, then press Update again.";
+                gMessageKind = 2;
+                Toast(L"Update didn't finish - see the message at the bottom", 2);
             }
         }
     }
