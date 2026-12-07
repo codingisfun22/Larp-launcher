@@ -39,6 +39,10 @@ larp's NVIDIA and AMD packages.
   launcher spots it. *Update to larp x.y.z* moves your saves (`data\`), shader
   cache, game folder, `controls.ini` and `options.ini` values across, as larp's
   README says to do, and switches to it.
+- **Kerosene mod menu (optional):** install the story-mode mod menu
+  [Kerosene](https://github.com/ACDevkit/Kerosene) from its `-larp.zip` in one
+  click, then turn it on or off with a switch (Game tab, or the pill on the
+  Library). F5 opens it in game. Remove sends its files to the Recycle Bin.
 - **Tooltips on everything.** Hover over any tab, button, badge or setting.
 - **Any screen:** it zooms itself to fit small laptops and fills big or ultrawide
   monitors in fullscreen, without stretching. Esc, F11 or a double-click on the bar

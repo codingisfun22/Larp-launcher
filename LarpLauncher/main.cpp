@@ -1379,6 +1379,8 @@ static DWORD WINAPI MigrProc(LPVOID) {
     // your saves and the game's settings
     if (DirThere(Join(a, L"data"))) ok &= CopyTree(Join(a, L"data"), b);
     if (DirThere(Join(a, L"mods"))) ok &= CopyTree(Join(a, L"mods"), b);
+    for (const wchar_t* ld : { L"bin\\xinput1_4.dll", L"bin\\xinput1_4.dll.off" })   // Kerosene's loader, on or off
+        if (FileThere(Join(a, ld)) && !FileThere(Join(b, ld))) ok &= CopyFileW(Join(a, ld).c_str(), Join(b, ld).c_str(), TRUE) != 0;
     // the shader cache: moved when it can be (instant on the same drive), else copied
     if (DirThere(Join(a, L"cache"))) {
         bool moved = !DirThere(Join(b, L"cache")) && SameVolume(a, b) &&
@@ -1442,6 +1444,119 @@ static bool PickExeFile(HWND owner, std::wstring& out) {
         fd->Release();
     }
     return got;
+}
+
+// ================================================================== Kerosene mod menu
+// Kerosene (github.com/ACDevkit/Kerosene) is a story-mode mod menu. Its larp zip
+// holds bin\xinput1_4.dll - a small loader larp's process picks up from its own bin
+// folder - and mods\ (ViceHook.dll, Kerosene.asi, Kerosene\). The switch here just
+// renames that loader to xinput1_4.dll.off and back: without it nothing of Kerosene loads.
+static const wchar_t* kKeroUrl = L"https://github.com/ACDevkit/Kerosene/releases/latest";
+static std::wstring KeroLoader()    { return Join(LarpBin(), L"xinput1_4.dll"); }
+static std::wstring KeroLoaderOff() { return Join(LarpBin(), L"xinput1_4.dll.off"); }
+static bool KeroInstalled() {
+    if (gRoot.empty()) return false;
+    return FileThere(Join(Join(gRoot, L"mods"), L"Kerosene.asi")) && (FileThere(KeroLoader()) || FileThere(KeroLoaderOff()));
+}
+static bool KeroOn() { return KeroInstalled() && FileThere(KeroLoader()); }
+static bool KeroSet(bool on) {
+    if (gProc) { Toast(L"Close the game first", 2); return false; }
+    BOOL ok = on ? MoveFileExW(KeroLoaderOff().c_str(), KeroLoader().c_str(), MOVEFILE_REPLACE_EXISTING)
+                 : MoveFileExW(KeroLoader().c_str(), KeroLoaderOff().c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (!ok) { gMessage = L"Could not switch Kerosene - is something using larp's bin folder?"; gMessageKind = 2; return false; }
+    Toast(on ? L"Kerosene on - press F5 in game" : L"Kerosene off", 1);
+    return true;
+}
+
+static bool PickZipFile(HWND owner, std::wstring& out) {
+    IFileDialog* fd = nullptr;
+    bool got = false;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fd))) && fd) {
+        COMDLG_FILTERSPEC filt[] = { { L"Kerosene for larp", L"Kerosene*larp*.zip" }, { L"ZIP files", L"*.zip" } };
+        fd->SetFileTypes(2, filt);
+        fd->SetTitle(L"Pick the Kerosene-...-larp.zip you downloaded");
+        DWORD opt = 0; fd->GetOptions(&opt);
+        fd->SetOptions(opt | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+        if (SUCCEEDED(fd->Show(owner))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(fd->GetResult(&item)) && item) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) { out = path; CoTaskMemFree(path); got = true; }
+                item->Release();
+            }
+        }
+        fd->Release();
+    }
+    return got;
+}
+
+// Unpacks the zip with Windows' own tar.exe (Windows 10 1803 and later), then copies
+// its bin\ and mods\ into larp's folder - exactly Kerosene's install steps.
+static void KeroInstallZip(const std::wstring& zip) {
+    if (gRoot.empty()) return;
+    if (gProc) { Toast(L"Close the game first", 2); return; }
+    wchar_t tmpBase[MAX_PATH]; GetTempPathW(MAX_PATH, tmpBase);
+    std::wstring tmp = Join(tmpBase, L"larp-kerosene-" + IntStr((long long)GetTickCount64()));
+    EnsureDir(tmp);
+    wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
+    std::wstring cmd = L"\"" + Join(sys, L"tar.exe") + L"\" -xf \"" + zip + L"\" -C \"" + tmp + L"\"";
+    STARTUPINFOW si{}; si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end()); buf.push_back(L'\0');
+    DWORD code = 1;
+    if (CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, tmp.c_str(), &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 60000);
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    // the zip may hold bin\ and mods\ at its top, or inside one folder
+    std::wstring src;
+    if (FileThere(Join(tmp, L"mods\\Kerosene.asi"))) src = tmp;
+    else {
+        WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(Join(tmp, L"*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != L'.' &&
+                    FileThere(Join(Join(tmp, fd.cFileName), L"mods\\Kerosene.asi"))) { src = Join(tmp, fd.cFileName); break; }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+    bool ok = !src.empty() && FileThere(Join(src, L"bin\\xinput1_4.dll"));
+    if (!ok) {
+        gMessage = code != 0 ? std::wstring(L"Could not unpack that zip.")
+                             : L"That zip isn't Kerosene for larp - download the one named Kerosene-...-larp.zip.";
+        gMessageKind = 2;
+        Toast(L"Kerosene was not installed", 2);
+    } else {
+        DeleteFileW(KeroLoaderOff().c_str());              // a fresh install starts switched on
+        ok = CopyTree(Join(src, L"bin"), gRoot) && CopyTree(Join(src, L"mods"), gRoot);
+        gMessage = ok ? L"Kerosene installed. Start the game and press F5 for the menu."
+                      : L"Some Kerosene files could not be copied into the Larp folder.";
+        gMessageKind = ok ? 1 : 2;
+        Toast(ok ? L"Kerosene installed - F5 in game" : L"Kerosene install didn't finish", ok ? 1 : 2);
+    }
+    std::wstring t2 = tmp; t2.push_back(L'\0');                // tidy the temporary folder
+    SHFILEOPSTRUCTW op{}; op.wFunc = FO_DELETE; op.pFrom = t2.c_str();
+    op.fFlags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+    SHFileOperationW(&op);
+}
+
+// Removes Kerosene's files to the Recycle Bin, so it can be undone.
+static void KeroRemove() {
+    if (gProc) { Toast(L"Close the game first", 2); return; }
+    std::wstring mods = Join(gRoot, L"mods");
+    std::wstring list;
+    for (const std::wstring& f : { KeroLoader(), KeroLoaderOff(), Join(mods, L"Kerosene.asi"), Join(mods, L"ViceHook.dll"), Join(mods, L"Kerosene") })
+        if (FileThere(f) || DirThere(f)) { list += f; list.push_back(L'\0'); }
+    if (list.empty()) return;
+    list.push_back(L'\0');
+    SHFILEOPSTRUCTW op{}; op.wFunc = FO_DELETE; op.pFrom = list.c_str();
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+    bool ok = SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+    gMessage = ok ? L"Kerosene removed (its files are in the Recycle Bin)." : L"Could not remove every Kerosene file.";
+    gMessageKind = ok ? 1 : 2;
+    Toast(ok ? L"Kerosene removed" : L"Kerosene not fully removed", ok ? 1 : 2);
 }
 
 // Folder picker. IFileDialog where available, the old shell browser otherwise.
@@ -3077,7 +3192,7 @@ static void PageLibrary() {
     {   // a slab of glass under the title block: readable over any frame of the video
         float tw = logo ? logoW : TextW(L"Grand Theft Auto VI", 44.f, 3);
         tw = (std::max)(tw, TextW(pth, 12.f, 0));
-        tw = (std::max)(tw, 660.f);                                 // room for the badge row and every button
+        tw = (std::max)(tw, 740.f);                                 // room for the badge row and every button
         float cw = Clampf(tw + 64.f, 640.f, WW - 2.f * left + 48.f);
         Card(left - 24.f, y - 24.f, cw, H + 50.f, 24.f, true);
     }
@@ -3155,6 +3270,14 @@ static void PageLibrary() {
         TipRect(x, y, w, 28.f, L"Skip intro goes straight to the menu, like larp's own launcher does. Click to change.");
         if (hit) { S.skipIntro = !S.skipIntro; gDirty = true; }
         x += w + 8.f;
+        if (KeroInstalled()) {
+            bool on = KeroOn();
+            w = PillBtn(NextId(), on ? L"Mod menu: on" : L"Mod menu: off", x, y, on, &hit);
+            TipRect(x, y, w, 28.f, on ? L"Kerosene loads with the game - F5 opens it. Click to turn it off."
+                                      : L"Kerosene is installed but off. Click to turn it on.");
+            if (hit) KeroSet(!on);
+            x += w + 8.f;
+        }
         if (gMigrState == 1) {
             w = PillBtn(NextId(), L"Moving to larp " + gMigrVer + L"...", x, y, true, &hit);
             TipRect(x, y, w, 28.f, L"Copying your saves, settings and shader cache into the new larp folder.");
@@ -3581,6 +3704,46 @@ static void PageGame() {
     RowToggle(L"Start without mods", L"Ignores the .dll and .asi files in mods\\", S.noMods);
     Tip(L"Stops larp printing its start-up advice (like the NVIDIA shader heap warning) into the log.");
     RowToggle(L"Hide larp's start-up advice", L"The shader heap and RAM speed tips in the log", S.noAdvisor);
+
+    RowHead(L"KEROSENE MOD MENU");
+    if (gRoot.empty()) {
+        RowInfo(L"Find larp first (Library, Scan).");
+    } else if (!KeroInstalled()) {
+        RowInfo(L"Kerosene is a story-mode mod menu and trainer, offline only. Download Kerosene-...-larp.zip from its GitHub, "
+                L"then Install picks that zip and puts it in the Larp folder for you.");
+        float y = RowStart(L"Kerosene", L"Not installed");
+        if (Button(NextId(), gRowL + gRowW - 330.f, y + 2.f, 160.f, 32.f, L"Download page"))
+            ShellExecuteW(nullptr, L"open", kKeroUrl, nullptr, nullptr, SW_SHOWNORMAL);
+        if (Button(NextId(), gRowL + gRowW - 160.f, y + 2.f, 160.f, 32.f, L"Install from zip...", 1, !gProc)) {
+            std::wstring z; if (PickZipFile(hWnd, z)) KeroInstallZip(z);
+        }
+        Tip(L"Download page opens Kerosene's latest release - get the zip whose name ends in -larp.zip. "
+            L"Install from zip copies its bin and mods folders into the Larp folder, exactly as Kerosene's README says.");
+        RowEnd(true);
+    } else {
+        bool on = KeroOn(), want = on;
+        Tip(L"On: the mod menu loads with the game - press F5 in game to open it (RB + d-pad left on a controller). "
+            L"Off: the game starts without it. Works by renaming Kerosene's loader (bin\\xinput1_4.dll); nothing is deleted.");
+        RowToggle(L"Kerosene mod menu", on ? L"On - press F5 in game" : L"Off - the game starts without it", want);
+        if (want != on) KeroSet(want);
+        {
+            float y = RowStart(L"Kerosene files", Join(gRoot, L"mods"));
+            static float armRemove = -99.f;
+            bool armed = gTime - armRemove < 3.f;
+            if (Button(NextId(), gRowL + gRowW - 450.f, y + 2.f, 140.f, 32.f, L"Open folder")) OpenFolder(Join(gRoot, L"mods"));
+            if (Button(NextId(), gRowL + gRowW - 300.f, y + 2.f, 140.f, 32.f, L"Update from zip...", 0, !gProc)) {
+                std::wstring z; if (PickZipFile(hWnd, z)) KeroInstallZip(z);
+            }
+            if (Button(NextId(), gRowL + gRowW - 150.f, y + 2.f, 150.f, 32.f, armed ? L"Click to confirm" : L"Remove", armed ? 1 : 0, !gProc)) {
+                if (armed) { KeroRemove(); armRemove = -99.f; } else armRemove = gTime;
+            }
+            Tip(L"Open folder shows Kerosene's files (its settings are in mods\\Kerosene\\settings.ini). Update installs a newer Kerosene zip over this one. "
+                L"Remove sends Kerosene's files to the Recycle Bin.");
+            RowEnd(true);
+        }
+        RowInfo(L"In game: F5 opens Kerosene (F7 stays larp's first-person view). Kerosene is alpha software and story mode only. "
+                L"If the game crashes with 'GPU device removed', run the NVIDIA fix on the Fixes tab.");
+    }
 
     RowHead(L"IN THE GAME");
     RowInfo(L"F10 opens larp's settings menu: upscaler (DLSS or FSR), frame generation, Reflex, sharpening and the frame cap - changes apply live, and show up on the Graphics tab here. "
