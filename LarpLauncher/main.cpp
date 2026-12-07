@@ -159,6 +159,9 @@ struct Settings {
     bool keyboardDriving = false;   // controls.ini keyboard_driving (larp 1.1.12+)
     float adsSens = 1.0f;           // controls.ini ads_sensitivity
     bool lmbMelee = false;          // controls.ini lmb_melee
+    bool flightMouse = false;       // controls.ini flight_mouse (larp 1.2+)
+    bool puzzleDrag = false;        // controls.ini left/right_stick_drag on Mouse4 / Mouse5 (larp 1.2+)
+    int  keptMips = 0;              // LARP_KEPT_MIPS_MB: 0 larp's default, 1 = 256, 2 = 512, 3 = 1024
     std::wstring ctlProfile;        // controls.ini profile, as larp's F10 menu set it
     bool vehicleAutoCenter = true;  // controls.ini default
     bool firstPerson = false;
@@ -283,6 +286,7 @@ static void LoadSettings() {
     S.textHeavy = RI(L"text_heavy", 0) != 0;
     S.textShadow = RI(L"text_shadow", 1) != 0;
     S.uiPct = RI(L"ui_pct", 0); if (S.uiPct) S.uiPct = Clampi(S.uiPct, 70, 160);
+    S.keptMips = Clampi(RI(L"kept_mips", 0), 0, 3);
     {
         wchar_t fb[256];
         GetPrivateProfileStringW(L"Launcher", L"font_family", L"", fb, 256, gIni.c_str());
@@ -332,6 +336,7 @@ static void SaveSettings() {
     WI(L"bg_mode", S.bgMode);                WI(L"animate", S.animate);
     WI(L"text_pct", S.textPct);              WI(L"text_heavy", S.textHeavy);
     WI(L"text_shadow", S.textShadow);        WI(L"ui_pct", S.uiPct);
+    WI(L"kept_mips", S.keptMips);
     WritePrivateProfileStringW(L"Launcher", L"font_family", S.fontFamily.c_str(), gIni.c_str());
     WritePrivateProfileStringW(L"Launcher", L"bg_image", S.bgImage.c_str(), gIni.c_str());
 }
@@ -483,6 +488,21 @@ static std::string IniSet(const std::string& txt, const char* key, const std::st
     }
     return out;
 }
+// Turns an active `key = value` line into a comment (larp's way of "not set").
+static std::string IniUnset(const std::string& txt, const char* key) {
+    std::string out; size_t i = 0;
+    while (i < txt.size()) {
+        size_t e = txt.find('\n', i);
+        bool nl = e != std::string::npos; if (!nl) e = txt.size();
+        std::string ln = txt.substr(i, e - i), code = ln;
+        size_t c = code.find_first_of(";#"); if (c != std::string::npos) code.resize(c);
+        size_t eq = code.find('=');
+        if (eq != std::string::npos && LowerTrim(code.substr(0, eq)) == key) ln = "; " + ln;
+        out += ln; if (nl) out += '\n';
+        i = e + 1;
+    }
+    return out;
+}
 static std::string Narrow(const std::wstring& w) { std::string s; for (wchar_t c : w) s.push_back(c < 128 ? (char)c : '?'); return s; }
 static std::string FStr(float v) { char b[32]; sprintf_s(b, "%.2f", v); return b; }
 
@@ -493,6 +513,8 @@ static std::wstring ControlsIni() { return Join(gRoot, L"controls.ini"); }
 static void LoadGameIni();
 static bool gLarpNewCtl = false;      // this larp's controls.example.ini knows keyboard_driving / ads_sensitivity (1.1.12+)
 static bool gLarpHasSdl = false;      // bin\SDL3.dll is there: DualSense / DualShock 4 work natively
+static bool gLarpFlight = false;      // controls.example.ini knows flight_mouse (1.2+)
+static bool gLarpDrag = false;        // controls.example.ini knows left_stick_drag (1.2+)
 static void LoadLarpFiles() {
     LoadGameIni();
     if (gRoot.empty()) return;
@@ -501,6 +523,8 @@ static void LoadLarpFiles() {
         std::string ex; ReadBytes(Join(gRoot, L"controls.example.ini"), ex);
         gLarpNewCtl = ex.find("ads_sensitivity") != std::string::npos && ex.find("keyboard_driving") != std::string::npos;
         gLarpHasSdl = FileThere(Join(LarpBin(), L"SDL3.dll"));
+        gLarpFlight = ex.find("flight_mouse") != std::string::npos;
+        gLarpDrag = ex.find("left_stick_drag") != std::string::npos;
     }
     if (ReadBytes(OptionsIni(), t)) {
         if (IniGet(t, "frame_rate", v)) S.frameRate = v == "30" ? 0 : v == "40" ? 1 : 2;
@@ -514,6 +538,8 @@ static void LoadLarpFiles() {
         S.keyboardDriving = IniGet(t, "keyboard_driving", v) && atoi(v.c_str()) != 0;
         S.adsSens = IniGet(t, "ads_sensitivity", v) ? Clampf((float)atof(v.c_str()), 0.1f, 2.f) : 1.f;
         S.lmbMelee = IniGet(t, "lmb_melee", v) && atoi(v.c_str()) != 0;
+        S.flightMouse = IniGet(t, "flight_mouse", v) && atoi(v.c_str()) != 0;
+        S.puzzleDrag = IniGet(t, "left_stick_drag", v) || IniGet(t, "right_stick_drag", v);
         S.ctlProfile.clear();
         if (IniGet(t, "profile", v)) for (char c : v) S.ctlProfile.push_back((wchar_t)c);
     }
@@ -543,7 +569,7 @@ static void SyncLarpFiles() {
         std::string t, v;
         bool had = ReadBytes(ControlsIni(), t);
         bool custom = fabsf(S.mouseSens - 1.f) > 0.004f || S.invertY || S.wheelInvert || !S.vehicleAutoCenter ||
-                      S.keyboardDriving || fabsf(S.adsSens - 1.f) > 0.004f || S.lmbMelee;
+                      S.keyboardDriving || fabsf(S.adsSens - 1.f) > 0.004f || S.lmbMelee || S.flightMouse || S.puzzleDrag;
         if (!had && !custom) return;                  // larp's built-in defaults: nothing to write
         if (!had) {
             ReadBytes(Join(gRoot, L"controls.example.ini"), t);
@@ -562,6 +588,14 @@ static void SyncLarpFiles() {
         putNew("keyboard_driving", S.keyboardDriving ? "1" : "0", !S.keyboardDriving);
         putNew("ads_sensitivity", FStr(S.adsSens), fabsf(S.adsSens - 1.f) <= 0.004f);
         putNew("lmb_melee", S.lmbMelee ? "1" : "0", !S.lmbMelee);
+        putNew("flight_mouse", S.flightMouse ? "1" : "0", !S.flightMouse);
+        if (S.puzzleDrag) {
+            if (!IniGet(n, "left_stick_drag", v)) n = IniSet(n, "left_stick_drag", "MOUSE4");
+            if (!IniGet(n, "right_stick_drag", v)) n = IniSet(n, "right_stick_drag", "MOUSE5");
+        } else {
+            n = IniUnset(n, "left_stick_drag");
+            n = IniUnset(n, "right_stick_drag");
+        }
         if (!had || n != t) WriteBytes(ControlsIni(), n);
     }
 }
@@ -1040,6 +1074,8 @@ static void ApplyEnvironment() {
     if (S.dstorageStaging != 32) SetEnvI(L"LARP_DSTORAGE_STAGING_MB", S.dstorageStaging);
     if (S.pipelineWaitMs > 0) SetEnvI(L"LARP_PIPELINE_WAIT_MS", S.pipelineWaitMs);
     if (S.d3d12Debug) SetEnvI(L"LARP_D3D12_DEBUG", 1);
+    static const int mips[4] = { 0, 256, 512, 1024 };
+    if (S.keptMips > 0) SetEnvI(L"LARP_KEPT_MIPS_MB", mips[Clampi(S.keptMips, 0, 3)]);
 }
 
 static std::wstring StampName(const wchar_t* prefix) {
@@ -1490,6 +1526,77 @@ static bool PickZipFile(HWND owner, std::wstring& out) {
     return got;
 }
 
+// The zip's contents are checked before anything is copied. Allowed:
+//   bin\xinput1_4.dll, bin\SDL3.dll (controller support), mods\ViceHook.dll, mods\Kerosene.asi,
+//   and inside mods\Kerosene\ only data (pictures, text, fonts, settings) - no programs or scripts.
+// Text files anywhere (README, licences) are fine; they are never copied.
+static bool KeroRunnable(const std::wstring& name) {
+    static const wchar_t* bad[] = { L".exe", L".dll", L".asi", L".sys", L".bat", L".cmd", L".ps1", L".psm1", L".vbs", L".vbe",
+        L".js", L".jse", L".wsf", L".wsh", L".scr", L".com", L".msi", L".msp", L".lnk", L".pif", L".cpl", L".hta", L".jar", L".reg", L".url", L".py" };
+    std::wstring n = name;
+    for (auto& c : n) c = (wchar_t)towlower(c);
+    for (auto* e : bad) { size_t l = wcslen(e); if (n.size() >= l && n.compare(n.size() - l, l, e) == 0) return true; }
+    return false;
+}
+static void KeroWalk(const std::wstring& base, const std::wstring& rel, std::wstring& refused) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(Join(rel.empty() ? base : Join(base, rel), L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == 0 || (fd.cFileName[1] == L'.' && fd.cFileName[2] == 0))) continue;
+        std::wstring r = rel.empty() ? std::wstring(fd.cFileName) : rel + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { KeroWalk(base, r, refused); if (!refused.empty()) break; continue; }
+        if (!KeroRunnable(fd.cFileName)) continue;
+        std::wstring low = r; for (auto& c : low) c = (wchar_t)towlower(c);
+        if (low == L"bin\\xinput1_4.dll" || low == L"bin\\sdl3.dll" || low == L"mods\\vicehook.dll" || low == L"mods\\kerosene.asi") continue;
+        refused = r; break;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+static std::wstring KeroCheckZip(const std::wstring& src) { std::wstring refused; KeroWalk(src, L"", refused); return refused; }
+
+// The newest Kerosene-...-larp.zip in Downloads, on the Desktop or next to the launcher.
+static const GUID kFolderDownloads = { 0x374de290, 0x123f, 0x4565, { 0x91, 0x64, 0x39, 0xc4, 0x92, 0x5e, 0x46, 0x7b } };
+static const GUID kFolderDesktop   = { 0xb4bfcc3a, 0xdb2c, 0x424c, { 0xb0, 0x29, 0x7f, 0xe9, 0x9a, 0x87, 0xc6, 0x41 } };
+static std::wstring gKeroZip;                           // what was found ("" = none)
+static float gKeroZipNext = 0.f;
+static std::wstring FindKeroZip() {
+    std::vector<std::wstring> dirs;
+    for (const GUID* g : { &kFolderDownloads, &kFolderDesktop }) {
+        PWSTR p = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(*g, 0, nullptr, &p)) && p) dirs.push_back(p);
+        if (p) CoTaskMemFree(p);
+    }
+    wchar_t me[MAX_PATH] = L""; GetModuleFileNameW(nullptr, me, MAX_PATH);
+    dirs.push_back(ParentOf(me));
+    std::wstring best; FILETIME bestT{};
+    for (auto& d : dirs) {
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(Join(d, L"Kerosene*larp*.zip").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (best.empty() || CompareFileTime(&fd.ftLastWriteTime, &bestT) > 0) { best = Join(d, fd.cFileName); bestT = fd.ftLastWriteTime; }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return best;
+}
+static void KeroInstallZip(const std::wstring& zip);
+// The switch going on: install from the zip it found (or one you pick) the first time, then just switch.
+static void KeroTurnOn(HWND owner) {
+    if (gProc) { Toast(L"Close the game first", 2); return; }
+    if (KeroInstalled()) { KeroSet(true); return; }
+    std::wstring z = FindKeroZip();
+    if (z.empty() && !PickZipFile(owner, z)) {
+        gMessage = L"Download Kerosene-...-larp.zip first (Download page on the Game tab), then flip the switch again - it finds the zip by itself.";
+        gMessageKind = 0;
+        Toast(L"Download Kerosene's -larp.zip first", 0);
+        return;
+    }
+    KeroInstallZip(z);
+}
+
 // Unpacks the zip with Windows' own tar.exe (Windows 10 1803 and later), then copies
 // its bin\ and mods\ into larp's folder - exactly Kerosene's install steps.
 static void KeroInstallZip(const std::wstring& zip) {
@@ -1523,14 +1630,29 @@ static void KeroInstallZip(const std::wstring& zip) {
         }
     }
     bool ok = !src.empty() && FileThere(Join(src, L"bin\\xinput1_4.dll"));
-    if (!ok) {
+    std::wstring refused;
+    if (ok) refused = KeroCheckZip(src);
+    if (ok && !refused.empty()) {
+        gMessage = L"Not installed: this zip has a file Kerosene shouldn't have (" + refused +
+                   L"). Only the loader, ViceHook.dll, Kerosene.asi and Kerosene's data are allowed. Download it again from Kerosene's GitHub.";
+        gMessageKind = 2;
+        Toast(L"Kerosene zip refused - unexpected file inside", 2);
+    } else if (!ok) {
         gMessage = code != 0 ? std::wstring(L"Could not unpack that zip.")
                              : L"That zip isn't Kerosene for larp - download the one named Kerosene-...-larp.zip.";
         gMessageKind = 2;
         Toast(L"Kerosene was not installed", 2);
     } else {
         DeleteFileW(KeroLoaderOff().c_str());              // a fresh install starts switched on
-        ok = CopyTree(Join(src, L"bin"), gRoot) && CopyTree(Join(src, L"mods"), gRoot);
+        // copy only the expected files - never the whole zip
+        std::wstring mods = Join(gRoot, L"mods");
+        EnsureDir(mods);
+        ok = CopyFileW(Join(src, L"bin\\xinput1_4.dll").c_str(), KeroLoader().c_str(), FALSE) != 0;
+        if (FileThere(Join(src, L"bin\\SDL3.dll")) && !FileThere(Join(LarpBin(), L"SDL3.dll")))
+            ok &= CopyFileW(Join(src, L"bin\\SDL3.dll").c_str(), Join(LarpBin(), L"SDL3.dll").c_str(), FALSE) != 0;
+        ok &= CopyFileW(Join(src, L"mods\\ViceHook.dll").c_str(), Join(mods, L"ViceHook.dll").c_str(), FALSE) != 0;
+        ok &= CopyFileW(Join(src, L"mods\\Kerosene.asi").c_str(), Join(mods, L"Kerosene.asi").c_str(), FALSE) != 0;
+        if (DirThere(Join(src, L"mods\\Kerosene"))) ok &= CopyTree(Join(src, L"mods\\Kerosene"), mods);
         gMessage = ok ? L"Kerosene installed. Start the game and press F5 for the menu."
                       : L"Some Kerosene files could not be copied into the Larp folder.";
         gMessageKind = ok ? 1 : 2;
@@ -3270,12 +3392,13 @@ static void PageLibrary() {
         TipRect(x, y, w, 28.f, L"Skip intro goes straight to the menu, like larp's own launcher does. Click to change.");
         if (hit) { S.skipIntro = !S.skipIntro; gDirty = true; }
         x += w + 8.f;
-        if (KeroInstalled()) {
+        if (!gRoot.empty() && !gProc) {
             bool on = KeroOn();
             w = PillBtn(NextId(), on ? L"Mod menu: on" : L"Mod menu: off", x, y, on, &hit);
-            TipRect(x, y, w, 28.f, on ? L"Kerosene loads with the game - F5 opens it. Click to turn it off."
-                                      : L"Kerosene is installed but off. Click to turn it on.");
-            if (hit) KeroSet(!on);
+            TipRect(x, y, w, 28.f, on ? std::wstring(L"Kerosene loads with the game - F5 opens it. Click to turn it off.")
+                                      : KeroInstalled() ? std::wstring(L"Kerosene is off. Click to turn it on.")
+                                      : std::wstring(L"Kerosene mod menu. Download Kerosene-...-larp.zip, then click - it finds the zip, checks it and installs it."));
+            if (hit) { if (on) KeroSet(false); else KeroTurnOn(hWnd); }
             x += w + 8.f;
         }
         if (gMigrState == 1) {
@@ -3709,16 +3832,20 @@ static void PageGame() {
     if (gRoot.empty()) {
         RowInfo(L"Find larp first (Library, Scan).");
     } else if (!KeroInstalled()) {
-        RowInfo(L"Kerosene is a story-mode mod menu and trainer, offline only. Download Kerosene-...-larp.zip from its GitHub, "
-                L"then Install picks that zip and puts it in the Larp folder for you.");
-        float y = RowStart(L"Kerosene", L"Not installed");
+        if (gTime >= gKeroZipNext) { gKeroZipNext = gTime + 2.f; gKeroZip = FindKeroZip(); }
+        bool want = false;
+        Tip(L"Flip it on and the launcher finds Kerosene-...-larp.zip in your Downloads (or on the Desktop), checks it holds only Kerosene's own files, "
+            L"installs it into the Larp folder and switches it on. After that this just turns it on and off. F5 opens it in game.");
+        RowToggle(L"Kerosene mod menu", gKeroZip.empty() ? std::wstring(L"Download Kerosene-...-larp.zip, then flip this on")
+                                                       : L"Found " + gKeroZip.substr(gKeroZip.find_last_of(L'\\') + 1) + L" - flip on to install", want);
+        if (want) KeroTurnOn(hWnd);
+        float y = RowStart(L"Get Kerosene", L"Story-mode mod menu, offline only - download the zip ending in -larp.zip");
         if (Button(NextId(), gRowL + gRowW - 330.f, y + 2.f, 160.f, 32.f, L"Download page"))
             ShellExecuteW(nullptr, L"open", kKeroUrl, nullptr, nullptr, SW_SHOWNORMAL);
-        if (Button(NextId(), gRowL + gRowW - 160.f, y + 2.f, 160.f, 32.f, L"Install from zip...", 1, !gProc)) {
+        if (Button(NextId(), gRowL + gRowW - 160.f, y + 2.f, 160.f, 32.f, L"Pick zip...", 0, !gProc)) {
             std::wstring z; if (PickZipFile(hWnd, z)) KeroInstallZip(z);
         }
-        Tip(L"Download page opens Kerosene's latest release - get the zip whose name ends in -larp.zip. "
-            L"Install from zip copies its bin and mods folders into the Larp folder, exactly as Kerosene's README says.");
+        Tip(L"Download page opens Kerosene's official GitHub releases. Pick zip... is for a zip saved somewhere other than Downloads or the Desktop.");
         RowEnd(true);
     } else {
         bool on = KeroOn(), want = on;
@@ -3731,13 +3858,14 @@ static void PageGame() {
             static float armRemove = -99.f;
             bool armed = gTime - armRemove < 3.f;
             if (Button(NextId(), gRowL + gRowW - 450.f, y + 2.f, 140.f, 32.f, L"Open folder")) OpenFolder(Join(gRoot, L"mods"));
-            if (Button(NextId(), gRowL + gRowW - 300.f, y + 2.f, 140.f, 32.f, L"Update from zip...", 0, !gProc)) {
-                std::wstring z; if (PickZipFile(hWnd, z)) KeroInstallZip(z);
+            if (Button(NextId(), gRowL + gRowW - 300.f, y + 2.f, 140.f, 32.f, L"Update", 0, !gProc)) {
+                std::wstring z = FindKeroZip();
+                if (!z.empty() || PickZipFile(hWnd, z)) KeroInstallZip(z);
             }
             if (Button(NextId(), gRowL + gRowW - 150.f, y + 2.f, 150.f, 32.f, armed ? L"Click to confirm" : L"Remove", armed ? 1 : 0, !gProc)) {
                 if (armed) { KeroRemove(); armRemove = -99.f; } else armRemove = gTime;
             }
-            Tip(L"Open folder shows Kerosene's files (its settings are in mods\\Kerosene\\settings.ini). Update installs a newer Kerosene zip over this one. "
+            Tip(L"Open folder shows Kerosene's files (its settings are in mods\\Kerosene\\settings.ini). Update installs the newest Kerosene-...-larp.zip from your Downloads over this one. "
                 L"Remove sends Kerosene's files to the Recycle Bin.");
             RowEnd(true);
         }
@@ -3790,6 +3918,17 @@ static void PageControls() {
             RowSlider(L"Aiming sensitivity", L"Look speed while aiming - 1.00 is no change", S.adsSens, 0.1f, 2.f, F2Str(S.adsSens) + L"x");
             Tip(L"With no weapon out, the left mouse button punches too. Saved in controls.ini.");
             RowToggle(L"Left click punches", L"Unarmed on foot", S.lmbMelee);
+            if (gLarpFlight) {
+                Tip(L"In a plane or helicopter's pilot seat, the mouse flies (pitch and roll) instead of turning the camera. "
+                    L"Needs flight keys bound - the Classic PC profile (F10, Controls) binds them. Saved in controls.ini. (larp 1.2+)");
+                RowToggle(L"Fly with the mouse", L"Planes and helicopters - needs the Classic PC profile", S.flightMouse);
+            }
+            if (gLarpDrag) {
+                Tip(L"For slide, drag, turn and dial puzzles: hold Mouse4 (back button) and move the mouse to steer the left stick, "
+                    L"Mouse5 (forward button) for the right stick. The camera pauses while held. "
+                    L"This takes those two buttons from the weapon wheel and RB. Saved in controls.ini. (larp 1.2+)");
+                RowToggle(L"Puzzle drag on the side mouse buttons", L"Hold Mouse4 / Mouse5 and move the mouse", S.puzzleDrag);
+            }
             {
                 std::wstring pr = S.ctlProfile.empty() ? std::wstring(L"modern (built-in)") : S.ctlProfile;
                 RowStart(L"Controls profile", L"Now: " + pr + L" - change it in game with F10, Controls");
@@ -3843,6 +3982,14 @@ static void PagePerformance() {
         L"Saved in larp's options.ini.");
     RowSliderI(L"Streaming budget", L"Lower it if video memory fills up. Saved to options.ini", S.streamBudget, 0, 6200,
         S.streamBudget == 0 ? std::wstring(L"Default") : IntStr(S.streamBudget) + L" MB", 100);
+    {
+        static const wchar_t* lab[4] = { L"Default", L"256 MB", L"512 MB", L"1024 MB" };
+        Tip(L"Caps how much extra texture detail larp keeps in video memory. 512 MB is larp's suggestion for 8 to 12 GB cards that run out of "
+            L"video memory or stutter; textures may sharpen a little later. Default leaves it to larp. (larp 1.1.11+, older builds ignore it.)");
+        RowSeg(L"Kept texture detail", gGpu.vramGB > 0 && gGpu.vramGB <= 12 ? std::wstring(L"512 MB helps 8-12 GB cards like yours")
+                                                                         : std::wstring(L"For 8-12 GB cards that run out of memory"), lab, 4, S.keptMips, 400.f);
+    }
+
     RowHead(L"SHADERS AND LOADING");
     {
         MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);
